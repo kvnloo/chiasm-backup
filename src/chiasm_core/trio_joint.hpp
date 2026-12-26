@@ -212,6 +212,58 @@ struct HapCovMap {
     }
 };
 
+struct SampleSvGL {
+    bool present = false;
+    int dp = 0;
+    int ad_ref = 0;
+    int ad_alt = 0;
+    int s0_alt = 0;
+    int s1_alt = 0;
+    std::array<double, 3> ll = {0.0, 0.0, 0.0};
+    double log_bf_net = 0.0;
+};
+
+static inline SampleSvGL sv_record_to_gl(const VcfRecord& r, int ploidy) {
+    SampleSvGL sv;
+    sv.present = true;
+    sv.dp = std::max(0, r.dp);
+    sv.ad_ref = std::max(0, r.ad_ref);
+    sv.ad_alt = std::max(0, r.ad_alt1);
+    sv.s0_alt = std::max(0, r.s0_alt);
+    sv.s1_alt = std::max(0, r.s1_alt);
+    if (sv.dp < sv.ad_ref + sv.ad_alt) sv.dp = sv.ad_ref + sv.ad_alt;
+    const double ln10_10 = std::log(10.0) / 10.0;
+    double lbf = 0.0;
+    if (std::isfinite(r.log_bf_net) && r.log_bf_net > 0.0) {
+        lbf = r.log_bf_net;
+    } else if (std::isfinite(r.qual) && r.qual > 0.0) {
+        lbf = r.qual * ln10_10;
+    }
+    sv.log_bf_net = lbf;
+
+    const double g1 = r.g_raw[1];
+    const double g2 = r.g_raw[2];
+    if (ploidy == 1) {
+        sv.ll = {0.0, -1e30, lbf};
+    } else if (std::isfinite(g1) && std::isfinite(g2) && (g1 != 0.0 || g2 != 0.0)) {
+        const double alt_lse = log_sum_exp(g1, g2);
+        sv.ll = {
+            0.0,
+            std::max(-1e30, lbf + (g1 - alt_lse)),
+            std::max(-1e30, lbf + (g2 - alt_lse))
+        };
+    } else if (std::isfinite(g1) && !std::isfinite(g2)) {
+        sv.ll = {0.0, lbf, -1e30};
+    } else if (!std::isfinite(g1) && std::isfinite(g2)) {
+        sv.ll = {0.0, -1e30, lbf};
+    } else {
+        const double gq_nats = std::max(0.0, static_cast<double>(r.gq)) * ln10_10;
+        if (r.gt == "1/1" || r.gt == "1|1") sv.ll = {0.0, std::max(-1e30, lbf - gq_nats), lbf};
+        else                                sv.ll = {0.0, lbf, std::max(-1e30, lbf - gq_nats)};
+    }
+    return sv;
+}
+
 struct RawVariant {
     int tid = 0;
     std::string chrom;
@@ -237,6 +289,10 @@ struct RawVariant {
     double read_log_bf = 0.0;
     int8_t read_phase = 0;
     int64_t read_ps_id = -1;
+
+    SampleSvGL sv_prob;
+    SampleSvGL sv_mat;
+    SampleSvGL sv_pat;
 };
 
 static inline void left_normalize_variant(
@@ -565,6 +621,7 @@ struct SampleGL {
     int ad_alt = 0;
     int s0_alt = 0;
     int s1_alt = 0;
+    int spanning_dp = 0;
     std::array<double, 3> ll = {0.0, 0.0, 0.0}; // Normalized Beta-Binomial log P(D | 0/0, 0/1, 1/1)
     double log_bf_net = 0.0;
 };
@@ -599,7 +656,10 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
             max_p = std::max(max_p, cands[j].end0);
             ++j;
         }
-        chunks.push_back({tid, cands[i].chrom, i, j, std::max<int64_t>(0, start_p - 500), max_p + 500});
+        const int64_t left_pad = cm.is_paired
+            ? std::clamp<int64_t>(static_cast<int64_t>(cm.ins_mean + 4.0 * cm.ins_sd), 500, 2000)
+            : 500;
+        chunks.push_back({tid, cands[i].chrom, i, j, std::max<int64_t>(0, start_p - left_pad), max_p + 500});
         i = j;
     }
 
@@ -619,6 +679,8 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
 
             struct LocalRead {
                 int64_t pos, end;
+                int64_t isize;
+                uint16_t flag;
                 uint8_t strand, mapq;
                 bool is_supp;
                 std::string seq;
@@ -637,6 +699,8 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 LocalRead lr;
                 lr.pos = b->core.pos;
                 lr.end = bam_endpos(b.get());
+                lr.isize = static_cast<int64_t>(b->core.isize);
+                lr.flag = b->core.flag;
                 lr.strand = (b->core.flag & BAM_FREVERSE) ? 1 : 0;
                 lr.mapq = b->core.qual;
                 lr.is_supp = (b->core.flag & BAM_FSUPPLEMENTARY) != 0;
@@ -677,6 +741,9 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 while (r_head < lreads.size() && lreads[r_head].end < rv.pos0 - 450) ++r_head;
 
                 int k0 = 0, n0 = 0, k1 = 0, n1 = 0, r0 = 0, r1 = 0;
+                int spanning_dp = 0;
+                bool used_sr_sv_bp = false;
+                double sum_e_alt[2] = {0.0, 0.0};
                 int exp_delta = (int)rv.alt.size() - (int)rv.ref.size();
 
                 if (!rv.is_sv && rv.ref.size() == rv.alt.size()) {
@@ -712,13 +779,28 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                         if (min_q < 8) continue;
                         bool is_alt = (std::memcmp(lr.seq.data() + q_at, rv.alt.data(), (size_t)vlen) == 0);
                         bool is_ref = (!is_alt && std::memcmp(lr.seq.data() + q_at, rv.ref.data(), (size_t)vlen) == 0);
+                        if (is_alt) {
+                            int s = lr.strand ? 1 : 0;
+                            double bq_alt = cm.sub_alt_err(s, static_cast<int>(min_q));
+                            double bq_tot = std::clamp(3.0 * bq_alt, 0.0, 1.0);
+                            double mq_err = std::pow(10.0, -static_cast<double>(lr.mapq) / 10.0);
+                            double e_r = std::clamp(bq_alt + (1.0 - bq_tot) * (mq_err / 3.0), 1e-5, 0.25);
+                            sum_e_alt[s] += e_r;
+                        }
                         if (lr.strand == 0) { ++n0; if (is_alt) ++k0; else if (is_ref) ++r0; }
                         else                { ++n1; if (is_alt) ++k1; else if (is_ref) ++r1; }
                     }
+                    spanning_dp = n0 + n1;
                 } else if (!rv.alt.empty() && rv.alt[0] != '<') {
                     int64_t pad = rv.is_sv ? 300 : 12;
                     int64_t w_beg = std::max<int64_t>(sl_beg, rv.pos0 - pad);
-                    int64_t w_end = std::min<int64_t>(sl_beg + (int64_t)rseq.size(), rv.pos0 + (int64_t)rv.ref.size() + pad);
+                    int64_t right_anchor = rv.pos0 + static_cast<int64_t>(rv.ref.size());
+                    if (!rv.is_sv && rv.vt == "INDEL" && rv.pos0 >= sl_beg &&
+                        right_anchor <= sl_beg + static_cast<int64_t>(rseq.size())) {
+                        int64_t rep_end = p0_indel_repeat_end(rseq, sl_beg, rv.pos0, rv.ref, rv.alt);
+                        right_anchor = std::max(right_anchor, std::min<int64_t>(rv.pos0 + 40, rep_end));
+                    }
+                    int64_t w_end = std::min<int64_t>(sl_beg + static_cast<int64_t>(rseq.size()), right_anchor + pad);
                     int tol = rv.is_sv ? std::max(10, std::abs(exp_delta) / 5) : 0;
 
                     std::string local_ref, local_alt;
@@ -760,10 +842,10 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                                     if (std::abs((int)n - (int)m) > 12) return 999;
                                     std::vector<int> prev(m + 1), cur(m + 1);
                                     for (size_t j = 0; j <= m; ++j) prev[j] = (int)j;
-                                    for (size_t i = 1; i <= n; ++i) {
-                                        cur[0] = (int)i;
+                                    for (size_t ii = 1; ii <= n; ++ii) {
+                                        cur[0] = (int)ii;
                                         for (size_t j = 1; j <= m; ++j) {
-                                            int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+                                            int cost = (a[ii - 1] == b[j - 1]) ? 0 : 1;
                                             cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
                                         }
                                         prev.swap(cur);
@@ -790,6 +872,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                                 bool is_ref = (!is_alt && d_ref <= max_allow && d_ref <= d_other);
                                 if (lr.strand == 0) { ++n0; if (is_alt) ++k0; else if (is_ref) ++r0; }
                                 else                { ++n1; if (is_alt) ++k1; else if (is_ref) ++r1; }
+                                ++spanning_dp;
                             }
                         } else if (spans && rv.is_sv) {
                             int64_t rp = lr.pos;
@@ -810,7 +893,8 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                             bool is_alt = (std::abs(net_delta - exp_delta) <= tol);
                             if (lr.strand == 0) { ++n0; if (is_alt) ++k0; else ++r0; }
                             else                { ++n1; if (is_alt) ++k1; else ++r1; }
-                        } else if (rv.is_sv && !lr.cigar.empty()) {
+                            ++spanning_dp;
+                        } else if (rv.is_sv && cm.mean_rlen >= 500.0 && !lr.cigar.empty()) {
                             uint32_t first_op = bam_cigar_op(lr.cigar.front());
                             uint32_t first_len = bam_cigar_oplen(lr.cigar.front());
                             uint32_t last_op = bam_cigar_op(lr.cigar.back());
@@ -840,6 +924,111 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                             if (lr.strand == 0) { ++n0; ++k0; } else { ++n1; ++k1; }
                         } else if (lr.pos <= rv.pos0 - 200 && lr.end >= rv.pos0 + 200) {
                             if (lr.strand == 0) { ++n0; ++r0; } else { ++n1; ++r1; }
+                            ++spanning_dp;
+                        }
+                    }
+                }
+
+                // Short-read SV breakpoint genotyping fallback (for non-calling samples when spanning_dp == 0)
+                if (rv.is_sv && spanning_dp == 0 && cm.mean_rlen < 500.0) {
+                    n0 = 0; n1 = 0; k0 = 0; k1 = 0; r0 = 0; r1 = 0;
+                    used_sr_sv_bp = true;
+                    const int64_t bp_flank = std::clamp<int64_t>(static_cast<int64_t>(cm.mean_rlen / 6.0), 10, 20);
+                    const int64_t sv_end = std::max(rv.pos0 + 1, rv.end0);
+                    const int64_t abs_svlen = std::max<int64_t>(std::abs(static_cast<int64_t>(rv.svlen)),
+                                                                std::abs(static_cast<int64_t>(exp_delta)));
+                    const bool is_del_sv = (rv.svtype == "DEL" || exp_delta <= -50);
+                    const bool is_ins_sv = (rv.svtype == "INS" || exp_delta >= 50);
+                    const double del_isize_th = std::max(
+                        cm.ins_p995,
+                        cm.ins_mean + std::max(2.5 * cm.ins_sd, 0.5 * static_cast<double>(abs_svlen)));
+                    const double del_isize_max = static_cast<double>(abs_svlen) + cm.ins_mean + 4.0 * cm.ins_sd;
+                    const int64_t left_scan_pad = (cm.is_paired && is_del_sv && abs_svlen >= 100)
+                        ? std::clamp<int64_t>(static_cast<int64_t>(cm.ins_mean + 4.0 * cm.ins_sd), 600, 2000)
+                        : std::max<int64_t>(600, static_cast<int64_t>(cm.p99_rlen) + 100);
+                    const int64_t left_beg_q = std::max<int64_t>(0, rv.pos0 - left_scan_pad);
+                    const int64_t left_end_q = rv.pos0 + 400;
+                    const bool split_windows = (sv_end - rv.pos0 > 1200);
+                    const int64_t win1_end = split_windows ? left_end_q : (sv_end + 400);
+
+                    auto classify_sr_sv_read = [&](const LocalRead& lr, bool allow_ref) {
+                        bool is_alt = false;
+                        bool has_clip15 = false;
+                        bool has_indel25_near = false;
+                        if (!lr.cigar.empty()) {
+                            uint32_t f_op = bam_cigar_op(lr.cigar.front());
+                            uint32_t f_len = bam_cigar_oplen(lr.cigar.front());
+                            uint32_t l_op = bam_cigar_op(lr.cigar.back());
+                            uint32_t l_len = bam_cigar_oplen(lr.cigar.back());
+                            if ((f_op == BAM_CSOFT_CLIP && f_len >= 15) || (l_op == BAM_CSOFT_CLIP && l_len >= 15)) {
+                                has_clip15 = true;
+                            }
+                            if (f_op == BAM_CSOFT_CLIP && f_len >= 15 &&
+                                (std::abs(lr.pos - rv.pos0) <= 50 || std::abs(lr.pos - sv_end) <= 50)) {
+                                is_alt = true;
+                            }
+                            if (l_op == BAM_CSOFT_CLIP && l_len >= 15 &&
+                                (std::abs(lr.end - rv.pos0) <= 50 || std::abs(lr.end - sv_end) <= 50)) {
+                                is_alt = true;
+                            }
+                            int64_t rp = lr.pos;
+                            for (uint32_t cop : lr.cigar) {
+                                uint32_t op = bam_cigar_op(cop), len = bam_cigar_oplen(cop);
+                                if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF || op == BAM_CREF_SKIP) {
+                                    rp += len;
+                                } else if (op == BAM_CDEL) {
+                                    if (len >= 25 && rp <= rv.pos0 + 50 && rp + static_cast<int64_t>(len) >= rv.pos0 - 50) {
+                                        has_indel25_near = true;
+                                        if (is_del_sv && len >= 30) is_alt = true;
+                                    }
+                                    rp += len;
+                                } else if (op == BAM_CINS) {
+                                    if (len >= 25 && std::abs(rp - rv.pos0) <= 50) {
+                                        has_indel25_near = true;
+                                        if (is_ins_sv && len >= 30) is_alt = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!is_alt && !lr.sa_tag.empty()) {
+                            bool near_bp = (std::abs(lr.pos - rv.pos0) <= 100 || std::abs(lr.end - rv.pos0) <= 100 ||
+                                            std::abs(lr.pos - sv_end) <= 100 || std::abs(lr.end - sv_end) <= 100);
+                            if (near_bp && lr.sa_tag.find(rv.chrom + ",") != std::string::npos) is_alt = true;
+                        }
+                        if (!is_alt && allow_ref && cm.is_paired && is_del_sv && abs_svlen >= 100 &&
+                            !lr.is_supp && (lr.flag & BAM_FPAIRED) && !(lr.flag & BAM_FMUNMAP) && lr.isize > 0) {
+                            if (lr.pos <= rv.pos0 + 50 && lr.pos + lr.isize >= sv_end - 50 &&
+                                static_cast<double>(lr.isize) >= del_isize_th &&
+                                static_cast<double>(lr.isize) <= del_isize_max) {
+                                is_alt = true;
+                            }
+                        }
+                        if (is_alt) {
+                            if (lr.strand == 0) { ++n0; ++k0; } else { ++n1; ++k1; }
+                            return;
+                        }
+                        if (allow_ref && !lr.is_supp && lr.mapq >= 20 && lr.sa_tag.empty() &&
+                            !has_clip15 && !has_indel25_near &&
+                            (!cm.is_paired || (lr.flag & BAM_FPROPER_PAIR) != 0) &&
+                            lr.pos <= rv.pos0 - bp_flank && lr.end >= rv.pos0 + bp_flank) {
+                            if (lr.strand == 0) { ++n0; ++r0; } else { ++n1; ++r1; }
+                        }
+                    };
+
+                    auto it_l = std::lower_bound(
+                        lreads.begin(), lreads.end(), left_beg_q,
+                        [](const LocalRead& a, int64_t p) { return a.pos < p; });
+                    for (auto it_cur = it_l; it_cur != lreads.end() && it_cur->pos <= win1_end; ++it_cur) {
+                        classify_sr_sv_read(*it_cur, true);
+                    }
+                    if (split_windows) {
+                        const int64_t right_beg_q = std::max(win1_end + 1, sv_end - std::max<int64_t>(400, static_cast<int64_t>(cm.p99_rlen) + 100));
+                        const int64_t right_end_q = sv_end + 400;
+                        auto it_r = std::lower_bound(
+                            lreads.begin(), lreads.end(), right_beg_q,
+                            [](const LocalRead& a, int64_t p) { return a.pos < p; });
+                        for (auto it_cur = it_r; it_cur != lreads.end() && it_cur->pos <= right_end_q; ++it_cur) {
+                            classify_sr_sv_read(*it_cur, false);
                         }
                     }
                 }
@@ -856,8 +1045,10 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 double e_hom_use = cm.e_hom_sub_emp;
                 double het_bias_use = 0.0;
                 if (!is_indel) {
-                    e0 = cm.e_sub_mean[0];
-                    e1 = cm.e_sub_mean[1];
+                    e0 = (k0 > 0) ? std::clamp(sum_e_alt[0] / static_cast<double>(k0), 1e-5, 0.10)
+                                  : std::clamp(cm.e_sub_mean[0] / 3.0, 1e-5, 0.25);
+                    e1 = (k1 > 0) ? std::clamp(sum_e_alt[1] / static_cast<double>(k1), 1e-5, 0.10)
+                                  : std::clamp(cm.e_sub_mean[1] / 3.0, 1e-5, 0.25);
                     kap0 = cm.kappa_sub[0];
                     kap1 = cm.kappa_sub[1];
                 } else {
@@ -869,6 +1060,14 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                     double p_slip_hp = pure_hp ? cm.hp_slip_rate(tr_len) : 0.0;
                     e_hom_use = cm.indel_hom_err(e0, e1, p_slip_hp, signed_len);
                     het_bias_use = cm.indel_het_bias(signed_len);
+                    if (used_sr_sv_bp) {
+                        // Conservative sensitivity bias (p_het = 0.30) & Pass-0 chimeric floor for short-read SV breakpoints
+                        e0 = std::clamp(std::max(e0, cm.eps_chim), 0.005, 0.15);
+                        e1 = std::clamp(std::max(e1, cm.eps_chim), 0.005, 0.15);
+                        kap0 = std::min(kap0, cm.kappa_pe_tail);
+                        kap1 = std::min(kap1, cm.kappa_pe_tail);
+                        het_bias_use = 0.20;
+                    }
                 }
 
                 int s_ploidy = cm.ploidy_at(rv.chrom, rv.pos0);
@@ -883,6 +1082,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 gl.ad_ref = r0 + r1;
                 gl.s0_alt = k0;
                 gl.s1_alt = k1;
+                gl.spanning_dp = spanning_dp;
                 gl.ll = {sc.ll_00, sc.ll_01, sc.ll_11};
                 gl.log_bf_net = sc.log_bf_net;
                 out[vi] = gl;
@@ -1014,6 +1214,11 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     std::vector<RawVariant> sv_list;
     std::map<std::pair<int, int64_t>, std::vector<size_t>> sv_bins;
 
+    auto merge_sv_gl = [](SampleSvGL& a, const SampleSvGL& b) {
+        if (!b.present) return;
+        if (!a.present || b.log_bf_net > a.log_bf_net) a = b;
+    };
+
     auto add_candidate = [&](RawVariant rv) {
         if (!rv.is_sv) {
             VarKey k{rv.tid, rv.pos0, rv.ref, rv.alt};
@@ -1044,9 +1249,27 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                     int la = std::max(1, std::abs(dst.svlen));
                     int lb = std::max(1, std::abs(rv.svlen));
                     if (std::min(la, lb) * 10 < std::max(la, lb) * 7) continue;
-                    if (dst.alt[0] == '<' && !rv.alt.empty() && rv.alt[0] != '<') {
+                    const bool dst_sym = (!dst.alt.empty() && dst.alt[0] == '<');
+                    const bool rv_sym = (!rv.alt.empty() && rv.alt[0] == '<');
+                    if (dst_sym && !rv_sym) {
                         dst.pos0 = rv.pos0; dst.ref = rv.ref; dst.alt = rv.alt;
                         dst.svlen = rv.svlen; dst.end0 = rv.end0;
+                    } else if (dst_sym == rv_sym &&
+                               !dst.asm_h1 && !dst.asm_h2 && !dst.from_proband_read &&
+                               !rv.asm_h1 && !rv.asm_h2 && !rv.from_proband_read) {
+                        // Deterministic parent-only coordinate canonicalization (mat <-> pat swap invariant)
+                        const double dst_plbf = std::max(dst.sv_mat.present ? dst.sv_mat.log_bf_net : -1.0,
+                                                         dst.sv_pat.present ? dst.sv_pat.log_bf_net : -1.0);
+                        const double rv_plbf  = std::max(rv.sv_mat.present ? rv.sv_mat.log_bf_net : -1.0,
+                                                         rv.sv_pat.present ? rv.sv_pat.log_bf_net : -1.0);
+                        const bool rv_better = (rv_plbf > dst_plbf) ||
+                                               (rv_plbf == dst_plbf &&
+                                                std::tie(rv.pos0, rv.ref, rv.alt, rv.svlen, rv.end0) <
+                                                std::tie(dst.pos0, dst.ref, dst.alt, dst.svlen, dst.end0));
+                        if (rv_better) {
+                            dst.pos0 = rv.pos0; dst.ref = rv.ref; dst.alt = rv.alt;
+                            dst.svlen = rv.svlen; dst.end0 = rv.end0;
+                        }
                     }
                     dst.asm_h1 = dst.asm_h1 || rv.asm_h1;
                     dst.asm_h2 = dst.asm_h2 || rv.asm_h2;
@@ -1054,6 +1277,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                     dst.from_proband_read = dst.from_proband_read || rv.from_proband_read;
                     dst.from_parent_read = dst.from_parent_read || rv.from_parent_read;
                     if (rv.read_log_bf > dst.read_log_bf) dst.read_log_bf = rv.read_log_bf;
+                    merge_sv_gl(dst.sv_prob, rv.sv_prob);
+                    merge_sv_gl(dst.sv_mat, rv.sv_mat);
+                    merge_sv_gl(dst.sv_pat, rv.sv_pat);
                     return;
                 }
             }
@@ -1065,7 +1291,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     for (auto& av : asm_vars) add_candidate(std::move(av));
 
-    auto ingest_chiasm_records = [&](const std::vector<VcfRecord>& recs, bool is_proband) {
+    // role: 0 = proband, 1 = maternal, 2 = paternal
+    auto build_raw_from_chiasm = [&](const std::vector<VcfRecord>& recs, int role, const ChannelModel& role_cm,
+                                     std::vector<RawVariant>& out_vec) {
         for (const auto& r : recs) {
             // Skip low-VAF somatic mosaic calls when building the germline diploid trio callset
             if (r.is_mosaic) continue;
@@ -1100,8 +1328,12 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                     rv.svlen = r.svlen;
                     // caller.hpp stores 0-based inclusive end0 -> convert cleanly to 0-based exclusive end0
                     rv.end0 = r.end0 + 1;
+                    SampleSvGL sv_gl = sv_record_to_gl(r, role_cm.ploidy_at(r.chrom, r.pos0));
+                    if (role == 0)      rv.sv_prob = sv_gl;
+                    else if (role == 1) rv.sv_mat = sv_gl;
+                    else                rv.sv_pat = sv_gl;
                 }
-                if (is_proband) {
+                if (role == 0) {
                     rv.from_proband_read = true;
                     rv.read_log_bf = r.log_bf_net;
                     if (r.gt == "1|0") { rv.read_phase = +1; rv.read_ps_id = r.ps_id; }
@@ -1109,15 +1341,38 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 } else {
                     rv.from_parent_read = true;
                 }
-                add_candidate(std::move(rv));
+                out_vec.push_back(std::move(rv));
             }
         }
     };
 
-    ingest_chiasm_records(prob_col.calls, true);
-    { std::vector<VcfRecord>().swap(prob_col.calls); }
-    if (has_mat) { ingest_chiasm_records(mat_col.calls, false); std::vector<VcfRecord>().swap(mat_col.calls); }
-    if (has_pat) { ingest_chiasm_records(pat_col.calls, false); std::vector<VcfRecord>().swap(pat_col.calls); }
+    {
+        std::vector<RawVariant> prob_raw;
+        build_raw_from_chiasm(prob_col.calls, 0, prob_col.cm, prob_raw);
+        std::vector<VcfRecord>().swap(prob_col.calls);
+        for (auto& rv : prob_raw) add_candidate(std::move(rv));
+    }
+    {
+        std::vector<RawVariant> parent_raw;
+        if (has_mat) { build_raw_from_chiasm(mat_col.calls, 1, mat_col.cm, parent_raw); std::vector<VcfRecord>().swap(mat_col.calls); }
+        if (has_pat) { build_raw_from_chiasm(pat_col.calls, 2, pat_col.cm, parent_raw); std::vector<VcfRecord>().swap(pat_col.calls); }
+        // Canonical role-independent parent sort guarantees exact maternal <-> paternal swap invariance on SV merges
+        std::sort(parent_raw.begin(), parent_raw.end(), [](const RawVariant& a, const RawVariant& b) {
+            if (a.is_sv != b.is_sv) return a.is_sv < b.is_sv;
+            if (a.tid != b.tid) return a.tid < b.tid;
+            if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+            if (a.svtype != b.svtype) return a.svtype < b.svtype;
+            if (a.svlen != b.svlen) return a.svlen < b.svlen;
+            if (a.ref != b.ref) return a.ref < b.ref;
+            if (a.alt != b.alt) return a.alt < b.alt;
+            const double la = std::max(a.sv_mat.present ? a.sv_mat.log_bf_net : -1.0,
+                                       a.sv_pat.present ? a.sv_pat.log_bf_net : -1.0);
+            const double lb = std::max(b.sv_mat.present ? b.sv_mat.log_bf_net : -1.0,
+                                       b.sv_pat.present ? b.sv_pat.log_bf_net : -1.0);
+            return la > lb;
+        });
+        for (auto& rv : parent_raw) add_candidate(std::move(rv));
+    }
 
     std::vector<RawVariant> cands;
     cands.reserve(small_map.size() + sv_list.size());
@@ -1211,57 +1466,287 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     if (has_mat) gl_mat = genotype_candidates_on_bam(cfg.maternal_bam, cfg.ref_path, mat_col.cm, cands, ref_store, nt);
     if (has_pat) gl_pat = genotype_candidates_on_bam(cfg.paternal_bam, cfg.ref_path, pat_col.cm, cands, ref_store, nt);
 
+    // 5b. Priority rule for SVs: when a sample called the SV in collect_chiasm_calls (paired-end / assembled /
+    //     split-read) and genotype_candidates_on_bam had no spanning coverage (or missed ALT support), preserve
+    //     the exact prior-free single-sample SV likelihood and molecule counts (never overwritten by Piece B).
+    auto apply_sv_call_gl = [&](std::vector<SampleGL>& gls, auto getter) {
+        for (size_t idx = 0; idx < cands.size(); ++idx) {
+            if (!cands[idx].is_sv) continue;
+            const SampleSvGL& sv = getter(cands[idx]);
+            if (!sv.present) continue;
+            auto& g = gls[idx];
+            if (g.spanning_dp == 0 || (g.ad_alt == 0 && sv.ad_alt > 0)) {
+                g.dp = sv.dp;
+                g.ad_ref = sv.ad_ref;
+                g.ad_alt = sv.ad_alt;
+                g.s0_alt = sv.s0_alt;
+                g.s1_alt = sv.s1_alt;
+                g.ll = sv.ll;
+                g.log_bf_net = sv.log_bf_net;
+            }
+        }
+    };
+    apply_sv_call_gl(gl_prob, [](const RawVariant& rv) -> const SampleSvGL& { return rv.sv_prob; });
+    if (has_mat) apply_sv_call_gl(gl_mat, [](const RawVariant& rv) -> const SampleSvGL& { return rv.sv_mat; });
+    if (has_pat) apply_sv_call_gl(gl_pat, [](const RawVariant& rv) -> const SampleSvGL& { return rv.sv_pat; });
+
     // 6. Unified Joint Bayesian Assembly + Read Reconciliation & Exact Mendelian Posterior
     // Fixed biological / model constants (documented openly):
-    //   - Human germline de novo mutation rate: mu = 1.2e-8 (LOG_MU = -18.23836)
-    //   - Polymorphic-site conditional HWE allele prior (neutral coalescent MAF ~ 0.20): {0.64, 0.32, 0.04}
+    //   - Human germline de novo mutation rates (per transmission, specific ALT allele):
+    //       MU_SNP   = 1.2e-8 / 3.0 (4.0e-9; per-base SNV rate divided by 3 specific ALT bases,
+    //                  matching per-specific-ALT substitution error sub_alt_err)
+    //       MU_INDEL = 1.5e-9, MU_SV = 1.0e-9
+    //   - Ascertainment-consistent genome-wide symmetric 9-cell parental prior P_gw[g_p][g_m]
+    //     initialized with the exact 5-haplotype Kingman neutral coalescent polymorphic shape
+    //     (theta0 = 1.5e-3, Dirichlet baseline N0 = 20,000 bp) and updated via EM over covered bases.
     //   - Assembly error rate floor: eps_asm_floor = 1e-3 (scaled smoothly by Pass-0 channel error rate)
-    constexpr double LOG_MU = -18.23836;
-    constexpr double LOG_HALF = -0.693147;
-    constexpr double LOG_1_MU = -1.2e-8;
-    std::array<double, 3> pi_par = {0.64, 0.32, 0.04};
-    if (has_mat || has_pat) {
-        for (int em_it = 0; em_it < 15; ++em_it) {
-            std::array<double, 3> cnt = {1.0, 0.5, 0.1};
-            double tot = 1.6;
-            size_t n_obs = 0;
-            auto accum_par = [&](const std::vector<SampleGL>& gls) {
-                for (size_t i = 0; i < gls.size(); ++i) {
-                    if (gls[i].dp < 8) continue;
-                    std::array<double, 3> lp = {
-                        gls[i].ll[0] + std::log(pi_par[0]),
-                        gls[i].ll[1] + std::log(pi_par[1]),
-                        gls[i].ll[2] + std::log(pi_par[2])
-                    };
-                    double lm = std::max({lp[0], lp[1], lp[2]});
-                    double w0 = std::exp(lp[0] - lm), w1 = std::exp(lp[1] - lm), w2 = std::exp(lp[2] - lm);
-                    double ws = w0 + w1 + w2;
-                    if (ws > 0.0) { cnt[0] += w0 / ws; cnt[1] += w1 / ws; cnt[2] += w2 / ws; tot += 1.0; ++n_obs; }
-                }
-            };
-            if (has_mat) accum_par(gl_mat);
-            if (has_pat) accum_par(gl_pat);
-            if (n_obs < 20) break;
-            double max_d = 0.0;
-            for (int g = 0; g < 3; ++g) {
-                double np = std::clamp(cnt[g] / tot, 0.005, 0.98);
-                max_d = std::max(max_d, std::abs(np - pi_par[g]));
-                pi_par[g] = np;
-            }
-            double s_p = pi_par[0] + pi_par[1] + pi_par[2];
-            for (int g = 0; g < 3; ++g) pi_par[g] /= s_p;
-            if (max_d < 1e-4) break;
+    constexpr double MU_SNP = 1.2e-8 / 3.0;
+    constexpr double MU_INDEL = 1.5e-9;
+    constexpr double MU_SV = 1.0e-9;
+    constexpr double LOG_HALF = -0.6931471805599453;
+
+    int64_t cov_bp = prob_col.total_cov_bases;
+    if (reg_flt.active) {
+        cov_bp = std::min<int64_t>(cov_bp, std::max<int64_t>(1, reg_flt.end - reg_flt.beg));
+    }
+
+    constexpr std::array<std::array<double, 3>, 3> PI_COAL = {{
+        {0.00, 0.24, 0.04},
+        {0.24, 0.16, 0.08},
+        {0.04, 0.08, 0.12}
+    }};
+    constexpr double N0 = 20000.0;
+    constexpr double THETA0 = 1.5e-3;
+    constexpr double ALPHA_POLY = N0 * THETA0;
+    constexpr double ALPHA_00 = N0 - ALPHA_POLY;
+
+    std::array<std::array<double, 3>, 3> P_gw{};
+    P_gw[0][0] = 1.0 - THETA0;
+    for (int gp = 0; gp < 3; ++gp) {
+        for (int gm = 0; gm < 3; ++gm) {
+            if (gp == 0 && gm == 0) continue;
+            P_gw[gp][gm] = THETA0 * PI_COAL[gp][gm];
         }
     }
-    const std::array<double, 3> LOG_PI_PAR = {std::log(pi_par[0]), std::log(pi_par[1]), std::log(pi_par[2])};
-    const double q_alt_hap = std::clamp(0.5 * pi_par[1] + pi_par[2], 1e-4, 1.0 - 1e-4);
-    const std::array<double, 3> LOG_PI_PAR_HAP = {std::log(1.0 - q_alt_hap), -1e30, std::log(q_alt_hap)};
-    auto log_pi_for = [&](int pl, int g) -> double { return (pl == 1) ? LOG_PI_PAR_HAP[g] : LOG_PI_PAR[g]; };
 
-    auto log_trans = [&](int a, int pg) -> double {
-        if (pg == 0) return (a == 0) ? LOG_1_MU : LOG_MU;
-        if (pg == 1) return LOG_HALF;
-        return (a == 1) ? LOG_1_MU : LOG_MU;
+    if (has_mat && has_pat) {
+        std::vector<size_t> eval_idx;
+        eval_idx.reserve(cands.size());
+        size_t n_small_cands = 0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].is_sv) continue;
+            ++n_small_cands;
+            if (gl_pat[i].dp >= 6 && gl_mat[i].dp >= 6 &&
+                pat_col.cm.ploidy_at(cands[i].chrom, cands[i].pos0) == 2 &&
+                mat_col.cm.ploidy_at(cands[i].chrom, cands[i].pos0) == 2) {
+                eval_idx.push_back(i);
+            }
+        }
+        const size_t n_eval = eval_idx.size();
+        double n_cov_eff = static_cast<double>(std::max<int64_t>(0, cov_bp)) *
+                           (static_cast<double>(n_eval) / static_cast<double>(std::max<size_t>(1, n_small_cands)));
+        double n_noncand = std::max(0.0, n_cov_eff - static_cast<double>(n_eval));
+
+        if (n_eval >= 20 && cov_bp > 0) {
+            auto cur_p = P_gw;
+            double last_obs_non00 = 0.0;
+            for (int em_it = 0; em_it < 15; ++em_it) {
+                double log_p[3][3];
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        log_p[gp][gm] = std::log(std::max(1e-12, cur_p[gp][gm]));
+                    }
+                }
+                double obs[3][3] = {};
+                for (size_t i : eval_idx) {
+                    double lp[3][3];
+                    double lm = -1e30;
+                    for (int gp = 0; gp < 3; ++gp) {
+                        for (int gm = 0; gm < 3; ++gm) {
+                            double v = (gl_pat[i].ll[gp] + gl_mat[i].ll[gm]) + log_p[gp][gm];
+                            lp[gp][gm] = v;
+                            if (v > lm) lm = v;
+                        }
+                    }
+                    double w[3][3];
+                    for (int gp = 0; gp < 3; ++gp) {
+                        for (int gm = 0; gm < 3; ++gm) {
+                            w[gp][gm] = std::exp(lp[gp][gm] - lm);
+                        }
+                    }
+                    // Symmetric sum so maternal <-> paternal swap is bit-exact invariant
+                    double ws = w[0][0] + w[1][1] + w[2][2]
+                              + (w[0][1] + w[1][0]) + (w[0][2] + w[2][0]) + (w[1][2] + w[2][1]);
+                    if (ws > 0.0) {
+                        double inv_ws = 1.0 / ws;
+                        for (int gp = 0; gp < 3; ++gp) {
+                            for (int gm = 0; gm < 3; ++gm) {
+                                obs[gp][gm] += w[gp][gm] * inv_ws;
+                            }
+                        }
+                    }
+                }
+                last_obs_non00 = (obs[0][1] + obs[1][0]) + (obs[0][2] + obs[2][0])
+                               + obs[1][1] + (obs[1][2] + obs[2][1]) + obs[2][2];
+
+                std::array<std::array<double, 3>, 3> cnt{};
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        double sym_obs = (gp == gm) ? obs[gp][gm] : 0.5 * (obs[gp][gm] + obs[gm][gp]);
+                        if (gp == 0 && gm == 0) {
+                            cnt[0][0] = sym_obs + ALPHA_00 + n_noncand;
+                        } else {
+                            cnt[gp][gm] = sym_obs + ALPHA_POLY * PI_COAL[gp][gm];
+                        }
+                    }
+                }
+                double c_tot = cnt[0][0] + cnt[1][1] + cnt[2][2]
+                             + (cnt[0][1] + cnt[1][0]) + (cnt[0][2] + cnt[2][0]) + (cnt[1][2] + cnt[2][1]);
+                std::array<std::array<double, 3>, 3> next_p{};
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        next_p[gp][gm] = cnt[gp][gm] / c_tot;
+                    }
+                }
+                double poly_sum = (next_p[0][1] + next_p[1][0]) + (next_p[0][2] + next_p[2][0])
+                                + next_p[1][1] + (next_p[1][2] + next_p[2][1]) + next_p[2][2];
+                double target_poly = std::clamp(poly_sum, 1e-4, 0.25);
+                double scale = (poly_sum > 0.0) ? (target_poly / poly_sum) : 0.0;
+                next_p[0][0] = 1.0 - target_poly;
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        if (gp == 0 && gm == 0) continue;
+                        next_p[gp][gm] = std::max(1e-12, next_p[gp][gm] * scale);
+                    }
+                }
+                double s_tot = next_p[0][0] + next_p[1][1] + next_p[2][2]
+                             + (next_p[0][1] + next_p[1][0]) + (next_p[0][2] + next_p[2][0]) + (next_p[1][2] + next_p[2][1]);
+                double max_d = 0.0;
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        next_p[gp][gm] /= s_tot;
+                        max_d = std::max(max_d, std::abs(next_p[gp][gm] - cur_p[gp][gm]));
+                    }
+                }
+                cur_p = next_p;
+                if (max_d < 1e-7) break;
+            }
+            if (last_obs_non00 >= 20.0) {
+                P_gw = cur_p;
+            }
+        }
+    } else if (has_mat != has_pat) {
+        const auto& obs_gl = has_mat ? gl_mat : gl_pat;
+        const auto& obs_cm = has_mat ? mat_col.cm : pat_col.cm;
+        std::vector<size_t> eval_idx;
+        eval_idx.reserve(cands.size());
+        size_t n_small_cands = 0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].is_sv) continue;
+            ++n_small_cands;
+            if (obs_gl[i].dp >= 6 && obs_cm.ploidy_at(cands[i].chrom, cands[i].pos0) == 2) {
+                eval_idx.push_back(i);
+            }
+        }
+        const size_t n_eval = eval_idx.size();
+        double n_cov_eff = static_cast<double>(std::max<int64_t>(0, cov_bp)) *
+                           (static_cast<double>(n_eval) / static_cast<double>(std::max<size_t>(1, n_small_cands)));
+        double n_noncand = std::max(0.0, n_cov_eff - static_cast<double>(n_eval));
+
+        if (n_eval >= 20 && cov_bp > 0) {
+            std::array<double, 3> cur_1p = {1.0 - THETA0 * 0.72, THETA0 * 0.48, THETA0 * 0.24};
+            double last_obs_non0 = 0.0;
+            for (int em_it = 0; em_it < 15; ++em_it) {
+                std::array<double, 3> log_p1 = {
+                    std::log(std::max(1e-12, cur_1p[0])),
+                    std::log(std::max(1e-12, cur_1p[1])),
+                    std::log(std::max(1e-12, cur_1p[2]))
+                };
+                std::array<double, 3> obs = {0.0, 0.0, 0.0};
+                for (size_t i : eval_idx) {
+                    double lp0 = obs_gl[i].ll[0] + log_p1[0];
+                    double lp1 = obs_gl[i].ll[1] + log_p1[1];
+                    double lp2 = obs_gl[i].ll[2] + log_p1[2];
+                    double lm = std::max({lp0, lp1, lp2});
+                    double w0 = std::exp(lp0 - lm), w1 = std::exp(lp1 - lm), w2 = std::exp(lp2 - lm);
+                    double ws = w0 + w1 + w2;
+                    if (ws > 0.0) {
+                        obs[0] += w0 / ws;
+                        obs[1] += w1 / ws;
+                        obs[2] += w2 / ws;
+                    }
+                }
+                last_obs_non0 = obs[1] + obs[2];
+                std::array<double, 3> cnt = {
+                    obs[0] + ALPHA_00 + ALPHA_POLY * 0.28 + n_noncand,
+                    obs[1] + ALPHA_POLY * 0.48,
+                    obs[2] + ALPHA_POLY * 0.24
+                };
+                double c_tot = cnt[0] + cnt[1] + cnt[2];
+                std::array<double, 3> next_1p = {cnt[0] / c_tot, cnt[1] / c_tot, cnt[2] / c_tot};
+                double non0 = next_1p[1] + next_1p[2];
+                double target_non0 = std::clamp(non0, 0.72 * 1e-4, 0.72 * 0.25);
+                double scale = (non0 > 0.0) ? (target_non0 / non0) : 0.0;
+                next_1p[0] = 1.0 - target_non0;
+                next_1p[1] = std::max(1e-12, next_1p[1] * scale);
+                next_1p[2] = std::max(1e-12, next_1p[2] * scale);
+                double s_tot = next_1p[0] + next_1p[1] + next_1p[2];
+                double max_d = 0.0;
+                for (int g = 0; g < 3; ++g) {
+                    next_1p[g] /= s_tot;
+                    max_d = std::max(max_d, std::abs(next_1p[g] - cur_1p[g]));
+                }
+                cur_1p = next_1p;
+                if (max_d < 1e-7) break;
+            }
+            if (last_obs_non0 >= 20.0) {
+                double theta_par = std::clamp((1.0 - cur_1p[0]) / 0.72, 1e-4, 0.25);
+                P_gw[0][0] = 1.0 - theta_par;
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        if (gp == 0 && gm == 0) continue;
+                        P_gw[gp][gm] = std::max(1e-12, theta_par * PI_COAL[gp][gm]);
+                    }
+                }
+                double s_tot = P_gw[0][0] + P_gw[1][1] + P_gw[2][2]
+                             + (P_gw[0][1] + P_gw[1][0]) + (P_gw[0][2] + P_gw[2][0]) + (P_gw[1][2] + P_gw[2][1]);
+                for (int gp = 0; gp < 3; ++gp) {
+                    for (int gm = 0; gm < 3; ++gm) {
+                        P_gw[gp][gm] /= s_tot;
+                    }
+                }
+            }
+        }
+    }
+
+    // Proband-only candidate-level prior (unchanged; unified_gate supplies genome-wide E-gate prior)
+    const std::array<double, 3> PROBAND_ONLY_PI = {0.64, 0.32, 0.04};
+    const std::array<double, 3> PROBAND_ONLY_LOG_PI = {
+        std::log(PROBAND_ONLY_PI[0]), std::log(PROBAND_ONLY_PI[1]), std::log(PROBAND_ONLY_PI[2])
+    };
+    const double prob_only_q_hap = std::clamp(0.5 * PROBAND_ONLY_PI[1] + PROBAND_ONLY_PI[2], 1e-4, 1.0 - 1e-4);
+    const std::array<double, 3> PROBAND_ONLY_LOG_PI_HAP = {
+        std::log(1.0 - prob_only_q_hap), -1e30, std::log(prob_only_q_hap)
+    };
+
+    // Unified ploidy-aware 9-cell parental prior: exact random-chromosome marginalization for haploid axes
+    auto p_par_for = [&](int pl_p, int pl_m) -> std::array<std::array<double, 3>, 3> {
+        auto P = P_gw;
+        if (pl_p == 1) {
+            for (int gm = 0; gm < 3; ++gm) {
+                P[0][gm] += 0.5 * P[1][gm];
+                P[2][gm] += 0.5 * P[1][gm];
+                P[1][gm] = 0.0;
+            }
+        }
+        if (pl_m == 1) {
+            for (int gp = 0; gp < 3; ++gp) {
+                P[gp][0] += 0.5 * P[gp][1];
+                P[gp][2] += 0.5 * P[gp][1];
+                P[gp][1] = 0.0;
+            }
+        }
+        return P;
     };
 
     // Fit CHIASM's single unified empirical-Bayes CalibrationGate over all proband candidate read log-BFs!
@@ -1272,8 +1757,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             all_prob_lbfs.push_back(gl_prob[i].log_bf_net);
         }
     }
-    int64_t cov_bp = std::max<int64_t>(1000, prob_col.total_cov_bases);
-    auto unified_gate = CalibrationGate::fit(all_prob_lbfs, cov_bp, 1e-3, 1e-7);
+    auto unified_gate = CalibrationGate::fit(all_prob_lbfs, std::max<int64_t>(1000, cov_bp), 1e-3, 1e-7);
 
     struct FinalSite {
         size_t cand_idx = 0;
@@ -1352,23 +1836,51 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             else                   { ll_c[3] += 2.0 * w_asm_loc; ll_c[1] += w_asm_loc; ll_c[2] += w_asm_loc; }
         }
 
-        // Exact joint Mendelian posterior over (G_C, G_P, G_M)
+        // Exact joint Mendelian posterior over (G_C, G_P, G_M) and mutually exclusive class posteriors
         std::array<double, 3> post_c_unphased = {-1e30, -1e30, -1e30};
         std::array<double, 3> post_p = {-1e30, -1e30, -1e30};
         std::array<double, 3> post_m = {-1e30, -1e30, -1e30};
         double post_c_01 = -1e30, post_c_10 = -1e30;
-        int map_p = 0, map_m = 0;
+        double lp_all_ref  = -1e30;
+        double lp_untrans  = -1e30;
+        double lp_mend_pat = -1e30;
+        double lp_mend_mat = -1e30;
+        double lp_mend_hom = -1e30;
+        double lp_dnm      = -1e30;
+        double lp_mv_c0    = -1e30;
+        double lp_mv_var   = -1e30;
+        auto add_mv = [&](int child_dos, double v) {
+            if (child_dos == 0) lp_mv_c0  = log_sum_exp(lp_mv_c0, v);
+            else                lp_mv_var = log_sum_exp(lp_mv_var, v);
+        };
 
         int pl_c = prob_col.cm.ploidy_at(rv.chrom, rv.pos0);
         int pl_m = has_mat ? mat_col.cm.ploidy_at(rv.chrom, rv.pos0) : 2;
         int pl_p = has_pat ? pat_col.cm.ploidy_at(rv.chrom, rv.pos0) : 2;
         bool male_chrY = (pl_c == 1 && has_pat && pl_p == 1 && (!has_mat || pl_m == 0 || gl_mat[i].dp == 0));
         bool male_chrX = (!male_chrY && pl_c == 1 && has_mat && pl_m == 2 && gl_mat[i].dp > 0 && (!has_pat || pl_p <= 1));
+        bool hap_child_unoriented = (pl_c == 1 && !male_chrX && !male_chrY);
+
+        const double mu_site = rv.is_sv ? MU_SV : ((rv.vt == "INDEL") ? MU_INDEL : MU_SNP);
+        const double log_mu_site = std::log(mu_site);
+        const double log_1_mu_site = std::log1p(-mu_site);
+        auto log_trans = [&](int a, int pg) -> double {
+            if (pg == 0) return (a == 0) ? log_1_mu_site : log_mu_site;
+            if (pg == 1) return LOG_HALF;
+            return (a == 1) ? log_1_mu_site : log_mu_site;
+        };
+
+        auto P_site = p_par_for(pl_p, pl_m);
+        double log_P_site[3][3];
+        for (int gp_i = 0; gp_i < 3; ++gp_i) {
+            for (int gm_i = 0; gm_i < 3; ++gm_i) {
+                log_P_site[gp_i][gm_i] = (P_site[gp_i][gm_i] > 0.0) ? std::log(P_site[gp_i][gm_i]) : -1e30;
+            }
+        }
 
         if (has_pat && has_mat) {
             const auto& gpat = gl_pat[i];
             const auto& gmat = gl_mat[i];
-            double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
                 if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
@@ -1376,77 +1888,265 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 int uc = a + b;
                 for (int g_p = 0; g_p < 3; ++g_p) {
                     if (pl_p == 1 && g_p == 1) continue;
+                    double lp_ll = (pl_p == 0) ? 0.0 : gpat.ll[g_p];
                     for (int g_m = 0; g_m < 3; ++g_m) {
                         if (pl_m == 1 && g_m == 1) continue;
+                        double lm_ll = (pl_m == 0) ? 0.0 : gmat.ll[g_m];
+                        if (hap_child_unoriented) {
+                            int h = (gc == 3) ? 1 : 0;
+                            double base_lp = ll_c[gc] + (lp_ll + lm_ll) + LOG_HALF + log_P_site[g_p][g_m];
+                            double lp_pat_o = base_lp + log_trans(h, g_p);
+                            double lp_mat_o = base_lp + log_trans(h, g_m);
+                            double lp = log_sum_exp(lp_pat_o, lp_mat_o);
+                            post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
+                            post_p[g_p] = log_sum_exp(post_p[g_p], lp);
+                            post_m[g_m] = log_sum_exp(post_m[g_m], lp);
+
+                            bool mend_p = (h == 0) ? (g_p <= 1) : (g_p >= 1);
+                            if (mend_p) {
+                                if (h == 0) {
+                                    if (g_p == 0 && g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp_pat_o);
+                                    else                      lp_untrans = log_sum_exp(lp_untrans, lp_pat_o);
+                                } else {
+                                    lp_mend_pat = log_sum_exp(lp_mend_pat, lp_pat_o);
+                                }
+                            } else {
+                                if (h == 1 && g_p == 0 && g_m == 0) lp_dnm = log_sum_exp(lp_dnm, lp_pat_o);
+                                else                                add_mv(uc, lp_pat_o);
+                            }
+
+                            bool mend_m = (h == 0) ? (g_m <= 1) : (g_m >= 1);
+                            if (mend_m) {
+                                if (h == 0) {
+                                    if (g_p == 0 && g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp_mat_o);
+                                    else                      lp_untrans = log_sum_exp(lp_untrans, lp_mat_o);
+                                } else {
+                                    lp_mend_mat = log_sum_exp(lp_mend_mat, lp_mat_o);
+                                }
+                            } else {
+                                if (h == 1 && g_p == 0 && g_m == 0) lp_dnm = log_sum_exp(lp_dnm, lp_mat_o);
+                                else                                add_mv(uc, lp_mat_o);
+                            }
+                            continue;
+                        }
                         double l_tr = 0.0;
                         if (male_chrX)      l_tr = log_trans(b, g_m);
                         else if (male_chrY) l_tr = log_trans(a, g_p);
                         else                l_tr = log_trans(a, g_p) + log_trans(b, g_m);
-                        double lp = ll_c[gc] + gpat.ll[g_p] + gmat.ll[g_m] + l_tr
-                                  + log_pi_for(pl_p, g_p) + log_pi_for(pl_m, g_m);
-                        if (lp > best_lp) { best_lp = lp; map_p = g_p; map_m = g_m; }
+                        double lp = ll_c[gc] + (lp_ll + lm_ll) + l_tr + log_P_site[g_p][g_m];
                         post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                         if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
                         if (gc == 2) post_c_10 = log_sum_exp(post_c_10, lp);
                         post_p[g_p] = log_sum_exp(post_p[g_p], lp);
                         post_m[g_m] = log_sum_exp(post_m[g_m], lp);
+
+                        if (male_chrX) {
+                            bool mend = (b == 0 && g_m <= 1) || (b == 1 && g_m >= 1);
+                            if (mend) {
+                                if (gc == 0) {
+                                    if (g_m == 0 && (pl_p == 0 || g_p == 0)) lp_all_ref = log_sum_exp(lp_all_ref, lp);
+                                    else                                     lp_untrans = log_sum_exp(lp_untrans, lp);
+                                } else {
+                                    lp_mend_mat = log_sum_exp(lp_mend_mat, lp);
+                                }
+                            } else {
+                                if (gc == 3 && g_m == 0) lp_dnm = log_sum_exp(lp_dnm, lp);
+                                else                     add_mv(uc, lp);
+                            }
+                        } else if (male_chrY) {
+                            bool mend = (a == 0 && g_p == 0) || (a == 1 && g_p == 2);
+                            if (mend) {
+                                if (gc == 0) lp_all_ref  = log_sum_exp(lp_all_ref, lp);
+                                else         lp_mend_pat = log_sum_exp(lp_mend_pat, lp);
+                            } else {
+                                if (gc == 3 && g_p == 0) lp_dnm = log_sum_exp(lp_dnm, lp);
+                                else                     add_mv(uc, lp);
+                            }
+                        } else {
+                            bool mend_p = (a == 0) ? (g_p <= 1) : (g_p >= 1);
+                            bool mend_m = (b == 0) ? (g_m <= 1) : (g_m >= 1);
+                            if (mend_p && mend_m) {
+                                if (gc == 0) {
+                                    if (g_p == 0 && g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp);
+                                    else                      lp_untrans = log_sum_exp(lp_untrans, lp);
+                                } else if (gc == 2) {
+                                    lp_mend_pat = log_sum_exp(lp_mend_pat, lp);
+                                } else if (gc == 1) {
+                                    lp_mend_mat = log_sum_exp(lp_mend_mat, lp);
+                                } else {
+                                    lp_mend_hom = log_sum_exp(lp_mend_hom, lp);
+                                }
+                            } else {
+                                if (uc == 1 && g_p == 0 && g_m == 0) lp_dnm = log_sum_exp(lp_dnm, lp);
+                                else                                 add_mv(uc, lp);
+                            }
+                        }
                     }
                 }
             }
         } else if (has_mat) {
             const auto& gmat = gl_mat[i];
-            double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
                 if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
-                double log_pa = male_chrX ? 0.0 : -1e30;
-                if (!male_chrX) {
-                    for (int g_p = 0; g_p < 3; ++g_p) log_pa = log_sum_exp(log_pa, log_trans(a, g_p) + LOG_PI_PAR[g_p]);
-                }
                 for (int g_m = 0; g_m < 3; ++g_m) {
                     if (pl_m == 1 && g_m == 1) continue;
-                    double lp = ll_c[gc] + gmat.ll[g_m] + log_pa + log_trans(b, g_m) + log_pi_for(pl_m, g_m);
-                    if (lp > best_lp) { best_lp = lp; map_m = g_m; }
+                    double lm_ll = (pl_m == 0) ? 0.0 : gmat.ll[g_m];
+                    if (hap_child_unoriented) {
+                        int h = (gc == 3) ? 1 : 0;
+                        double log_p_mat_o = -1e30, log_p_pat_o = -1e30;
+                        for (int g_p = 0; g_p < 3; ++g_p) {
+                            log_p_mat_o = log_sum_exp(log_p_mat_o, log_P_site[g_p][g_m]);
+                            log_p_pat_o = log_sum_exp(log_p_pat_o, log_P_site[g_p][g_m] + log_trans(h, g_p));
+                        }
+                        double lp_mat_o = ll_c[gc] + lm_ll + LOG_HALF + log_trans(h, g_m) + log_p_mat_o;
+                        double lp_pat_o = ll_c[gc] + lm_ll + LOG_HALF + log_p_pat_o;
+                        double lp = log_sum_exp(lp_pat_o, lp_mat_o);
+                        post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
+                        post_m[g_m] = log_sum_exp(post_m[g_m], lp);
+
+                        bool mend_m = (h == 0) ? (g_m <= 1) : (g_m >= 1);
+                        if (mend_m) {
+                            if (h == 0) {
+                                if (g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp_mat_o);
+                                else          lp_untrans = log_sum_exp(lp_untrans, lp_mat_o);
+                            } else {
+                                lp_mend_mat = log_sum_exp(lp_mend_mat, lp_mat_o);
+                            }
+                        } else {
+                            add_mv(uc, lp_mat_o);
+                        }
+                        if (h == 0) {
+                            if (g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp_pat_o);
+                            else          lp_untrans = log_sum_exp(lp_untrans, lp_pat_o);
+                        } else {
+                            lp_mend_pat = log_sum_exp(lp_mend_pat, lp_pat_o);
+                        }
+                        continue;
+                    }
+                    double log_p_unobs = -1e30;
+                    for (int g_p = 0; g_p < 3; ++g_p) {
+                        double term = log_P_site[g_p][g_m];
+                        if (!male_chrX) term += log_trans(a, g_p);
+                        log_p_unobs = log_sum_exp(log_p_unobs, term);
+                    }
+                    double lp = ll_c[gc] + lm_ll + log_trans(b, g_m) + log_p_unobs;
                     post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                     if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
                     if (gc == 2) post_c_10 = log_sum_exp(post_c_10, lp);
                     post_m[g_m] = log_sum_exp(post_m[g_m], lp);
+
+                    bool mend_m = (b == 0) ? (g_m <= 1) : (g_m >= 1);
+                    if (mend_m) {
+                        if (male_chrX) {
+                            if (gc == 0) {
+                                if (g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp);
+                                else          lp_untrans = log_sum_exp(lp_untrans, lp);
+                            } else {
+                                lp_mend_mat = log_sum_exp(lp_mend_mat, lp);
+                            }
+                        } else if (gc == 0) {
+                            if (g_m == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp);
+                            else          lp_untrans = log_sum_exp(lp_untrans, lp);
+                        } else if (gc == 2) {
+                            lp_mend_pat = log_sum_exp(lp_mend_pat, lp);
+                        } else if (gc == 1) {
+                            lp_mend_mat = log_sum_exp(lp_mend_mat, lp);
+                        } else {
+                            lp_mend_hom = log_sum_exp(lp_mend_hom, lp);
+                        }
+                    } else {
+                        add_mv(uc, lp);
+                    }
                 }
             }
         } else if (has_pat) {
             const auto& gpat = gl_pat[i];
-            double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
                 if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
-                double log_pb = male_chrY ? 0.0 : -1e30;
-                if (!male_chrY) {
-                    for (int g_m = 0; g_m < 3; ++g_m) log_pb = log_sum_exp(log_pb, log_trans(b, g_m) + LOG_PI_PAR[g_m]);
-                }
                 for (int g_p = 0; g_p < 3; ++g_p) {
                     if (pl_p == 1 && g_p == 1) continue;
-                    double lp = ll_c[gc] + gpat.ll[g_p] + log_trans(a, g_p) + log_pb + log_pi_for(pl_p, g_p);
-                    if (lp > best_lp) { best_lp = lp; map_p = g_p; }
+                    double lp_ll = (pl_p == 0) ? 0.0 : gpat.ll[g_p];
+                    if (hap_child_unoriented) {
+                        int h = (gc == 3) ? 1 : 0;
+                        double log_p_pat_o = -1e30, log_p_mat_o = -1e30;
+                        for (int g_m = 0; g_m < 3; ++g_m) {
+                            log_p_pat_o = log_sum_exp(log_p_pat_o, log_P_site[g_p][g_m]);
+                            log_p_mat_o = log_sum_exp(log_p_mat_o, log_P_site[g_p][g_m] + log_trans(h, g_m));
+                        }
+                        double lp_pat_o = ll_c[gc] + lp_ll + LOG_HALF + log_trans(h, g_p) + log_p_pat_o;
+                        double lp_mat_o = ll_c[gc] + lp_ll + LOG_HALF + log_p_mat_o;
+                        double lp = log_sum_exp(lp_pat_o, lp_mat_o);
+                        post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
+                        post_p[g_p] = log_sum_exp(post_p[g_p], lp);
+
+                        bool mend_p = (h == 0) ? (g_p <= 1) : (g_p >= 1);
+                        if (mend_p) {
+                            if (h == 0) {
+                                if (g_p == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp_pat_o);
+                                else          lp_untrans = log_sum_exp(lp_untrans, lp_pat_o);
+                            } else {
+                                lp_mend_pat = log_sum_exp(lp_mend_pat, lp_pat_o);
+                            }
+                        } else {
+                            add_mv(uc, lp_pat_o);
+                        }
+                        if (h == 0) {
+                            if (g_p == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp_mat_o);
+                            else          lp_untrans = log_sum_exp(lp_untrans, lp_mat_o);
+                        } else {
+                            lp_mend_mat = log_sum_exp(lp_mend_mat, lp_mat_o);
+                        }
+                        continue;
+                    }
+                    double log_p_unobs = -1e30;
+                    for (int g_m = 0; g_m < 3; ++g_m) {
+                        double term = log_P_site[g_p][g_m];
+                        if (!male_chrY) term += log_trans(b, g_m);
+                        log_p_unobs = log_sum_exp(log_p_unobs, term);
+                    }
+                    double lp = ll_c[gc] + lp_ll + log_trans(a, g_p) + log_p_unobs;
                     post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                     if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
                     if (gc == 2) post_c_10 = log_sum_exp(post_c_10, lp);
                     post_p[g_p] = log_sum_exp(post_p[g_p], lp);
+
+                    bool mend_p = (a == 0) ? (g_p <= 1) : (g_p >= 1);
+                    if (mend_p) {
+                        if (male_chrY) {
+                            if (gc == 0) lp_all_ref  = log_sum_exp(lp_all_ref, lp);
+                            else         lp_mend_pat = log_sum_exp(lp_mend_pat, lp);
+                        } else if (gc == 0) {
+                            if (g_p == 0) lp_all_ref = log_sum_exp(lp_all_ref, lp);
+                            else          lp_untrans = log_sum_exp(lp_untrans, lp);
+                        } else if (gc == 2) {
+                            lp_mend_pat = log_sum_exp(lp_mend_pat, lp);
+                        } else if (gc == 1) {
+                            lp_mend_mat = log_sum_exp(lp_mend_mat, lp);
+                        } else {
+                            lp_mend_hom = log_sum_exp(lp_mend_hom, lp);
+                        }
+                    } else {
+                        add_mv(uc, lp);
+                    }
                 }
             }
         } else {
             const std::array<double, 4> lp_prior = {
-                LOG_PI_PAR[0], LOG_PI_PAR[1] + LOG_HALF, LOG_PI_PAR[1] + LOG_HALF, LOG_PI_PAR[2]
+                PROBAND_ONLY_LOG_PI[0],
+                PROBAND_ONLY_LOG_PI[1] + LOG_HALF,
+                PROBAND_ONLY_LOG_PI[1] + LOG_HALF,
+                PROBAND_ONLY_LOG_PI[2]
             };
-            double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
                 if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int uc = (gc == 0) ? 0 : (gc == 3 ? 2 : 1);
-                double lp = ll_c[gc] + ((pl_c == 1) ? LOG_PI_PAR_HAP[uc] : lp_prior[gc]);
-                if (lp > best_lp) { best_lp = lp; }
+                double lp = ll_c[gc] + ((pl_c == 1) ? PROBAND_ONLY_LOG_PI_HAP[uc] : lp_prior[gc]);
                 post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                 if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
                 if (gc == 2) post_c_10 = log_sum_exp(post_c_10, lp);
@@ -1515,74 +2215,96 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             fs.prob_ps = -1;
         }
 
-        // Exact complete Mendelian inheritance classification (zero ad-hoc de novo filter ladder!)
+        // Exact posterior-class Mendelian inheritance classification (zero ad-hoc de novo filter ladder!)
         if (has_pat || has_mat) {
             if (has_pat && pl_p == 1) fs.pat_gt = (best_p == 2) ? "1" : "0";
             if (has_mat && pl_m == 1) fs.mat_gt = (best_m == 2) ? "1" : "0";
             if (has_mat && pl_m == 0) { fs.mat_gt = "./."; fs.mat_gq = 0; fs.mat_pl = {0, 0, 0}; }
+            if (has_pat && pl_p == 0) { fs.pat_gt = "./."; fs.pat_gq = 0; fs.pat_pl = {0, 0, 0}; }
+
+            // Condition class comparison on child carrier status (uc == 0 vs uc > 0) so uc == 0
+            // reference mass never leaks into inheritance classification of a called variant child.
+            double lp_mend_c0  = log_sum_exp(lp_all_ref, lp_untrans);
+            double lp_mend_var = log_sum_exp(log_sum_exp(lp_mend_pat, lp_mend_mat), lp_mend_hom);
 
             if (has_pat && has_mat) {
                 if (male_chrX) {
-                    bool x_mend_ok = (best_c_dos == 0) ? (best_m <= 1) : (best_m >= 1);
-                    if (!x_mend_ok) {
-                        fs.inheritance = (best_c_dos == 2 && best_m == 0 && map_m == 0 && gl_mat[i].dp > 0) ? "DE_NOVO" : "MENDELIAN_VIOLATION";
+                    if (best_c_dos == 0) {
+                        fs.inheritance = (lp_mv_c0 > lp_mend_c0) ? "MENDELIAN_VIOLATION" : "UNTRANSMITTED";
+                    } else if (lp_dnm >= lp_mend_var && lp_dnm >= lp_mv_var && gl_mat[i].dp > 0) {
+                        fs.inheritance = "DE_NOVO";
+                    } else if (lp_mv_var > lp_mend_var && lp_mv_var > lp_dnm) {
+                        fs.inheritance = "MENDELIAN_VIOLATION";
                     } else {
-                        fs.inheritance = (best_c_dos == 0) ? "UNTRANSMITTED" : "MATERNAL";
+                        fs.inheritance = "MATERNAL";
                     }
                 } else if (male_chrY) {
-                    bool y_mend_ok = (best_c_dos == 0) ? (best_p == 0) : (best_p >= 1);
-                    if (!y_mend_ok) {
-                        fs.inheritance = (best_c_dos == 2 && best_p == 0 && map_p == 0 && gl_pat[i].dp > 0) ? "DE_NOVO" : "MENDELIAN_VIOLATION";
+                    if (best_c_dos == 0) {
+                        fs.inheritance = (lp_mv_c0 > lp_mend_c0) ? "MENDELIAN_VIOLATION" : "UNTRANSMITTED";
+                    } else if (lp_dnm >= lp_mend_var && lp_dnm >= lp_mv_var && gl_pat[i].dp > 0) {
+                        fs.inheritance = "DE_NOVO";
+                    } else if (lp_mv_var > lp_mend_var && lp_mv_var > lp_dnm) {
+                        fs.inheritance = "MENDELIAN_VIOLATION";
                     } else {
-                        fs.inheritance = (best_c_dos == 0) ? "UNTRANSMITTED" : "PATERNAL";
+                        fs.inheritance = "PATERNAL";
                     }
                 } else {
-                    bool mendelian_ok = false;
-                    if (best_c_dos == 0) mendelian_ok = (best_p <= 1 && best_m <= 1);
-                    else if (best_c_dos == 2) mendelian_ok = (best_p >= 1 && best_m >= 1);
-                    else mendelian_ok = !((best_p == 0 && best_m == 0) || (best_p == 2 && best_m == 2));
-
-                    if (!mendelian_ok) {
-                        if (best_c_dos == 1 && best_p == 0 && best_m == 0 && map_p == 0 && map_m == 0 &&
-                            gl_pat[i].dp > 0 && gl_mat[i].dp > 0) {
-                            fs.inheritance = "DE_NOVO";
-                        } else {
-                            fs.inheritance = "MENDELIAN_VIOLATION";
-                        }
-                    } else if (best_c_dos == 0) {
-                        fs.inheritance = "UNTRANSMITTED";
-                    } else if (best_c_dos == 2) {
+                    bool dnm_eligible = hap_child_unoriented ? (best_c_dos == 2) : (best_c_dos == 1);
+                    if (best_c_dos == 0) {
+                        fs.inheritance = (lp_mv_c0 > lp_mend_c0) ? "MENDELIAN_VIOLATION" : "UNTRANSMITTED";
+                    } else if (dnm_eligible && lp_dnm >= lp_mend_var && lp_dnm >= lp_mv_var &&
+                               gl_pat[i].dp > 0 && gl_mat[i].dp > 0) {
+                        fs.inheritance = "DE_NOVO";
+                    } else if (lp_mv_var > lp_mend_var && (!dnm_eligible || lp_mv_var > lp_dnm)) {
+                        fs.inheritance = "MENDELIAN_VIOLATION";
+                    } else if (best_c_dos == 2 && !hap_child_unoriented) {
                         fs.inheritance = "BOTH";
-                    } else if (fs.oriented_to_parents && fs.prob_gt == "1|0") {
-                        fs.inheritance = "PATERNAL";
-                    } else if (fs.oriented_to_parents && fs.prob_gt == "0|1") {
-                        fs.inheritance = "MATERNAL";
-                    } else if (best_p >= 1 && best_m == 0) {
-                        fs.inheritance = "PATERNAL";
-                    } else if (best_m >= 1 && best_p == 0) {
-                        fs.inheritance = "MATERNAL";
                     } else {
-                        fs.inheritance = "BOTH";
+                        bool is_pat = (lp_mend_pat - lp_mend_mat >= 2.3) ||
+                                      (best_p > 0 && best_m == 0 && lp_mend_pat > lp_mend_mat);
+                        bool is_mat = (lp_mend_mat - lp_mend_pat >= 2.3) ||
+                                      (best_m > 0 && best_p == 0 && lp_mend_mat > lp_mend_pat);
+                        if (is_pat)      fs.inheritance = "PATERNAL";
+                        else if (is_mat) fs.inheritance = "MATERNAL";
+                        else             fs.inheritance = "BOTH";
                     }
                 }
             } else if (has_mat) {
-                bool mend_ok = !((best_c_dos == 2 && best_m == 0) || (best_c_dos == 0 && best_m == 2));
-                if (!mend_ok) fs.inheritance = "MENDELIAN_VIOLATION";
-                else if (best_c_dos == 0) fs.inheritance = "UNTRANSMITTED";
-                else if (best_c_dos == 2) fs.inheritance = "BOTH";
-                else if (best_m == 0) fs.inheritance = "PATERNAL";
-                else if (best_m == 2 || (fs.oriented_to_parents && fs.prob_gt == "0|1")) fs.inheritance = "MATERNAL";
-                else if (fs.oriented_to_parents && fs.prob_gt == "1|0") fs.inheritance = "PATERNAL";
-                else fs.inheritance = "BOTH";
+                if (best_c_dos == 0) {
+                    fs.inheritance = (lp_mv_c0 > lp_mend_c0) ? "MENDELIAN_VIOLATION" : "UNTRANSMITTED";
+                } else if (lp_mv_var > lp_mend_var) {
+                    fs.inheritance = "MENDELIAN_VIOLATION";
+                } else if (male_chrX) {
+                    fs.inheritance = "MATERNAL";
+                } else if (best_c_dos == 2 && !hap_child_unoriented) {
+                    fs.inheritance = "BOTH";
+                } else {
+                    bool is_pat = (lp_mend_pat - lp_mend_mat >= 2.3) ||
+                                  (best_m == 0 && lp_mend_pat > lp_mend_mat);
+                    bool is_mat = (lp_mend_mat - lp_mend_pat >= 2.3) ||
+                                  (best_m == 2 && lp_mend_mat > lp_mend_pat);
+                    if (is_pat)      fs.inheritance = "PATERNAL";
+                    else if (is_mat) fs.inheritance = "MATERNAL";
+                    else             fs.inheritance = "BOTH";
+                }
             } else {
-                bool mend_ok = !((best_c_dos == 2 && best_p == 0) || (best_c_dos == 0 && best_p == 2));
-                if (!mend_ok) fs.inheritance = "MENDELIAN_VIOLATION";
-                else if (best_c_dos == 0) fs.inheritance = "UNTRANSMITTED";
-                else if (best_c_dos == 2) fs.inheritance = "BOTH";
-                else if (best_p == 0) fs.inheritance = "MATERNAL";
-                else if (best_p == 2 || (fs.oriented_to_parents && fs.prob_gt == "1|0")) fs.inheritance = "PATERNAL";
-                else if (fs.oriented_to_parents && fs.prob_gt == "0|1") fs.inheritance = "MATERNAL";
-                else fs.inheritance = "BOTH";
+                if (best_c_dos == 0) {
+                    fs.inheritance = (lp_mv_c0 > lp_mend_c0) ? "MENDELIAN_VIOLATION" : "UNTRANSMITTED";
+                } else if (lp_mv_var > lp_mend_var) {
+                    fs.inheritance = "MENDELIAN_VIOLATION";
+                } else if (male_chrY) {
+                    fs.inheritance = "PATERNAL";
+                } else if (best_c_dos == 2 && !hap_child_unoriented) {
+                    fs.inheritance = "BOTH";
+                } else {
+                    bool is_mat = (lp_mend_mat - lp_mend_pat >= 2.3) ||
+                                  (best_p == 0 && lp_mend_mat > lp_mend_pat);
+                    bool is_pat = (lp_mend_pat - lp_mend_mat >= 2.3) ||
+                                  (best_p == 2 && lp_mend_pat > lp_mend_mat);
+                    if (is_mat)      fs.inheritance = "MATERNAL";
+                    else if (is_pat) fs.inheritance = "PATERNAL";
+                    else             fs.inheritance = "BOTH";
+                }
             }
         }
 
